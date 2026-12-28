@@ -84,7 +84,8 @@ pub service Front {
     /// `key`'s server couldn't be reached, or with `sent`, it ended the connection without an answer. Also
     /// called some time after a [[Decision.Later]].
     fn failed(ask: Ask, key: str, sent: bool) -> Decision
-    /// Called once for each [[Decision.Pass]].
+    /// Called once for each [[Decision.Pass]], also when the client had left before it was made, and once for a
+    /// [[Decision.Later]] whose client left meanwhile.
     fn ended(end: End)
 }
 
@@ -109,8 +110,9 @@ pub struct Config {
     pub max_connections: u64 = 10000
 }
 
-enum Job { Decide { ask: Ask }, Failed { ask: Ask, key: str, sent: bool } }
-struct Done { id: Id, what: Decision }
+enum Job { Decide { ask: Ask }, Failed { ask: Ask, key: str, sent: bool, owed: bool } }
+/// `owed` is the key of the request that is still to be reported when the program was asked, or empty.
+struct Done { id: Id, what: Decision, owed: str = "" }
 
 /// The parts that the threads share.
 pub struct Handle {
@@ -132,7 +134,7 @@ pub fn work(h: Handle) needs { Front } {
     while (try h.jobs.recv()) is .Ok(job) {
         let done = match job {
             .Decide { ask } => Done { id: ask.id, what: Front.decide(ask) }
-            .Failed { ask, key, sent } => Done { id: ask.id, what: Front.failed(ask, key, sent) }
+            .Failed { ask, key, sent, owed } => Done { id: ask.id, what: Front.failed(ask, key, sent), owed: if owed { key.clone() } else { "" } }
         }
         let _ = h.done.send(done)
         h.waker.wake()

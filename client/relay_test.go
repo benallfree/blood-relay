@@ -524,10 +524,34 @@ func TestLater(t *testing.T) {
 	if took := time.Since(start); res.StatusCode != 200 || took < 200*time.Millisecond || took > 3*time.Second {
 		t.Error(res.StatusCode, took, body)
 	}
-	c, _ := net.Dial("tcp", addr)
-	io.WriteString(c, "GET /head HTTP/1.1\r\nHost: later.test\r\n\r\n")
-	c.Close()
 	if res, _ := do(t, req("GET", "h.test", "/head", nil)); res.StatusCode != 200 {
 		t.Error(res.StatusCode)
+	}
+}
+
+// A client that leaves before there is a decision: the program still hears that the request is over, once.
+func TestLeavingEarly(t *testing.T) {
+	mu.Lock()
+	from := len(said)
+	mu.Unlock()
+	for _, host := range []string{"later.test", "slower.test"} {
+		c, _ := net.Dial("tcp", addr)
+		io.WriteString(c, "GET /head HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
+		c.Close()
+	}
+	time.Sleep(8 * time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	later, slower := 0, 0
+	for _, s := range said[from:] {
+		if strings.HasPrefix(s, "ended later") || strings.HasPrefix(s, "ended found") {
+			later++
+		}
+		if s == "ended slower.test 0 0 0" {
+			slower++
+		}
+	}
+	if later != 1 || slower != 1 {
+		t.Errorf("%d and %d reports, want 1 of each: %q", later, slower, said[from:])
 	}
 }

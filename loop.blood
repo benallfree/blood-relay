@@ -187,7 +187,10 @@ priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.sys.Clock, std.sys
         }
         while handle.done.try_recv() is .Ok(d) {
             let slot = d.id.slot.to_u64()
-            if r.lines[slot].turn != d.id.turn || r.lines[slot].client is .Gone || r.lines[slot].step != .Deciding { continue }
+            if r.lines[slot].turn != d.id.turn || r.lines[slot].client is .Gone || r.lines[slot].step != .Deciding {
+                r.missed(d)
+                continue
+            }
             r.decided(slot, d.what, now)
             if !ready.contains(slot) { ready.push(slot) }
         }
@@ -253,7 +256,7 @@ priv fn Relay.late(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.s
         let again = key.clone()
         r.lines[slot].later = .None
         r.lines[slot].until = 0
-        let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: again, sent: false })
+        let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: again, sent: false, owed: false })
         return
     }
     if r.lines[slot].step == .Connecting {
@@ -266,6 +269,10 @@ priv fn Relay.late(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.s
 
 /// Ends a connection at once.
 priv fn Relay.end(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.lines[slot].later is .Some(key) {
+        let _ = r.ends.try_send(nothing_sent(Id { slot: slot.to_u32(), turn: r.lines[slot].turn }, key))
+        r.lines[slot].later = .None
+    }
     r.told(slot, now)
     r.close_app(slot)
     if r.lines[slot].client is .Live { fd } {
@@ -292,6 +299,16 @@ priv fn Relay.close_app(mut r: Relay, slot: u64) needs { std.sys.Net, std.sys.Po
     r.lines[slot].app_over = false
 }
 
+/// A decision about a request whose client has left. The program still learns that it is over.
+priv fn Relay.missed(mut r: Relay, d: Done) {
+    let key = match d.what { .Pass { key, .. } => key.clone(), .Later { key } => key.clone(), .Answer { .. } => return }
+    // The connection's end has reported it already.
+    if d.owed != "" && d.owed == key { return }
+    let _ = r.ends.try_send(nothing_sent(d.id, key))
+}
+
+priv fn nothing_sent(id: Id, key: str) -> End { End { id, key: key.clone(), status: 0, sent: 0, received: 0, first_ms: 0, ms: 0 } }
+
 /// Reports how the request ended.
 priv fn Relay.told(mut r: Relay, slot: u64, now: u64) {
     if !r.lines[slot].owed { return }
@@ -303,7 +320,7 @@ priv fn Relay.told(mut r: Relay, slot: u64, now: u64) {
 priv fn Relay.ask_again(mut r: Relay, slot: u64, sent: bool) {
     r.lines[slot].step = .Deciding
     r.lines[slot].until = 0
-    let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: r.lines[slot].key.clone(), sent })
+    let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: r.lines[slot].key.clone(), sent, owed: r.lines[slot].owed })
 }
 
 priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {

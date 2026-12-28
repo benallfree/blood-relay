@@ -5,6 +5,7 @@ namespace check
 layer Rules(socket: str, address: str): relay.Front needs { std.sys.Stdio, std.sys.Clock } {
     fn decide(ask: relay.Ask) -> relay.Decision {
         if ask.host == "slow.test" { std.sys.Clock.sleep(std.time.millis(300)) }
+        if ask.host == "slower.test" { std.sys.Clock.sleep(std.time.millis(6500)) }
         match ask.host {
             "answer.test" => .Answer { status: 418, headers: [("X-Peer", ask.peer.clone())], body: std.bytes.of_str("${ask.method} ${ask.target}") }
             "gone.test" => .Pass { to: .Socket { path: "$socket.gone" }, key: "gone" }
