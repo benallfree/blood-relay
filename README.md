@@ -1,4 +1,4 @@
-# blood-relay
+# relay
 
 A reverse proxy for HTTP/1.1 in Blood. One thread handles every connection, and the program decides about each request on other threads: answer it, or pass it to a server on a Unix socket or a TCP address.
 
