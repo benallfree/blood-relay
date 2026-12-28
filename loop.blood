@@ -69,6 +69,8 @@ priv struct Line {
     timing: str = ""
     /// When the request was passed on.
     passed: u64 = 0
+    /// The Unix socket to try again, while the server has no room for another connection.
+    dial: Option<str> = .None
     /// Decided with `Later`: it is asked about again at `until`, with this key.
     later: Option<str> = .None
     status: u16 = 0
@@ -143,7 +145,7 @@ pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll } {
 pub fn Relay.port(r: Relay) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(r.listener) ?? 0 }
 
 /// Runs until [[Handle.stop]], with the handle that came with it.
-pub fn Relay.run(move r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, Peer } {
+pub fn Relay.run(move r: Relay, handle: Handle) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, Peer } {
     let relay = move r
     relay.turns(handle)
     let Relay { jobs, ends, listener, poll, lines, .. } = move relay
@@ -166,7 +168,7 @@ priv fn drop_link(move l: Link) needs { std.sys.Net } { match move l { .Live { f
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 
-priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, Peer } {
+priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, Peer } {
     let events = Vec.new<std.sys.PollEvent>()
     let sweep = now_ms() + SWEEP_MS
     let stop_at: u64 = 0
@@ -208,7 +210,11 @@ priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.sys.Clock, std.sys
             for slot in 0..r.lines.len_linear() {
                 if r.lines[slot].client is .Gone { continue }
                 let idle = r.lines[slot].step == .Head && r.lines[slot].rx.is_empty()
-                if stop_at > 0 && idle { r.end(slot, now) } else if r.lines[slot].until > 0 && now >= r.lines[slot].until { r.late(slot, now) }
+                if stop_at > 0 && idle { r.end(slot, now) } else if r.lines[slot].until > 0 && now >= r.lines[slot].until { r.late(slot, now) } else if r.lines[slot].dial is .Some(path) {
+                    let again = path.clone()
+                    r.dial(slot, again, now)
+                    if r.lines[slot].step == .Passing { busy.push(slot) }
+                }
             }
             if stop_at == 0 && !r.listening && r.open < r.config.max_connections { r.listen(true) }
         }
@@ -263,6 +269,7 @@ priv fn Relay.late(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.s
         return
     }
     if r.lines[slot].step == .Connecting {
+        r.lines[slot].dial = .None
         r.close_app(slot)
         r.ask_again(slot, false)
         return
@@ -326,7 +333,7 @@ priv fn Relay.ask_again(mut r: Relay, slot: u64, sent: bool) {
     let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: r.lines[slot].key.clone(), sent, owed: r.lines[slot].owed })
 }
 
-priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
+priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { std.os.Libc, std.sys.Net } {
     match d {
         .Answer { status, headers, body } => {
             r.told(slot, now)
@@ -356,17 +363,9 @@ priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { st
             r.lines[slot].timing = timing.clone()
             let done = match to {
                 .Socket { path } => {
-                    match move (try std.sys.Unix.connect(path)) {
-                        .Ok(fd) => {
-                            std.sys.Net.set_nonblocking(fd, true) ?? ()
-                            drop_link(std.mem.replace<Link>(mut r.lines[slot].app, .Live { fd }))
-                            true
-                        }
-                        .Err(_) => {
-                            r.ask_again(slot, false)
-                            return
-                        }
-                    }
+                    r.lines[slot].until = now + r.config.connect_ms
+                    r.dial(slot, path, now)
+                    return
                 }
                 .Address { text } => {
                     let .Some(at) = opt_address(text) else {
@@ -396,6 +395,29 @@ priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { st
         }
     }
 }
+
+/// Connects to a Unix socket. On Linux a server with a full backlog says so, and the next sweep tries again.
+priv fn Relay.dial(mut r: Relay, slot: u64, path: str, now: u64) needs { std.os.Libc, std.sys.Net } {
+    match move (try dial_now(path)) {
+        .Ok(fd) => {
+            r.lines[slot].dial = .None
+            drop_link(std.mem.replace<Link>(mut r.lines[slot].app, .Live { fd }))
+            r.lines[slot].begin(now)
+        }
+        .Err(e) => {
+            if e.code == std.os.EAGAIN {
+                r.lines[slot].dial = .Some(path.clone())
+                r.lines[slot].step = .Connecting
+                return
+            }
+            r.lines[slot].dial = .None
+            r.ask_again(slot, false)
+        }
+    }
+}
+
+/// `std.sys.Unix.connect` would wait for room in the backlog, and every connection with it.
+priv fn dial_now(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { std.os.unix_connect_nonblocking(path)? }
 
 priv fn opt_address(text: str) -> Option<std.sys.SocketAddr> { match try std.sys.SocketAddr.parse(text) { .Ok(a) => .Some(a), .Err(_) => .None } }
 
@@ -446,7 +468,7 @@ priv fn Relay.turn(mut r: Relay, slot: u64, now: u64, stopping: bool) -> bool ne
     if r.lines[slot].client is .Gone { return false }
     let left = ROUNDS
     loop {
-        let moved = r.lines[slot].read()
+        let moved = r.lines[slot].read(r.config.max_head)
         let went = r.advance(slot, now, stopping)
         if went is .None { return false }
         if went == .Some(true) { moved = true }
@@ -477,9 +499,9 @@ priv fn Line.wants_client(l: Line, max_head: u64) -> bool { !l.client_over && l.
 priv fn Line.wants_app(l: Line) -> bool { l.app is .Live { .. } && !l.app_over && (l.step == .Passing || l.step == .Raw) && l.from_app.len() < ROOM * 5 && l.tx.len() - l.tx_at < ROOM }
 
 /// Reads what has come.
-priv fn Line.read(mut l: Line) -> bool needs { std.sys.Net } {
+priv fn Line.read(mut l: Line, max_head: u64) -> bool needs { std.sys.Net } {
     let moved = false
-    if l.wants_client(1048576) { if l.client is .Live { fd } {
+    if l.wants_client(max_head) { if l.client is .Live { fd } {
         match try std.sys.Net.recv_upto(fd, mut l.rx, PIECE) {
             .Ok(n) => {
                 moved = true

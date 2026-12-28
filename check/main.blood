@@ -10,6 +10,7 @@ layer Rules(socket: str, address: str): relay.Front needs { std.sys.Stdio, std.s
             "answer.test" => .Answer { status: 418, headers: [("X-Peer", ask.peer.clone())], body: std.bytes.of_str("${ask.method} ${ask.target}") }
             "gone.test" => .Pass { to: .Socket { path: "$socket.gone" }, key: "gone" }
             "goneaddress.test" => .Pass { to: .Address { text: "127.0.0.1:1" }, key: "goneaddress" }
+            "full.test" => .Pass { to: .Socket { path: "$socket.full" }, key: "full" }
             "back.test" => .Pass { to: .Socket { path: "$socket.gone" }, key: "back" }
             "later.test" => .Later { key: "later" }
             "replied.test" => .Pass { to: .Socket { path: socket.clone() }, key: "replied", defaults: [("X-Two", "mine"), ("X-Mine", "yes"), ("Vary", "Origin")], hide: ["x-hidden-"], timing: "wake;dur=2.5" }
@@ -39,12 +40,12 @@ priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.byt
 
 pub fn main() { provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } { provide { Ipv4 } { run(std.os.args()) } } }
 
-priv fn run(args: [str]) needs { std.tasks.Tasks, relay.Peer, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio, std.sys.Signals } {
+priv fn run(args: [str]) needs { std.os.Libc, std.tasks.Tasks, relay.Peer, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Signals } {
     let words: Vec<str> = []
     for a in args { words.push(a.clone()) }
     let n = words.len()
     let port = std.num.parse_u64(words[n - 3]) ?? 0
-    let (r, handle) = try { relay.bind(std.sys.SocketAddr.localhost(port.to_u16()), relay.Config { head_ms: 1500, idle_ms: 3000, drain_ms: 1500 })? } catch {
+    let (r, handle) = try { relay.bind(std.sys.SocketAddr.localhost(port.to_u16()), relay.Config { max_head: 2097152, head_ms: 1500, connect_ms: 2000, idle_ms: 3000, drain_ms: 1500 })? } catch {
         _ => {
             say("can't listen\n")
             return

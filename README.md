@@ -8,13 +8,14 @@ Bodies, streamed answers and upgraded connections (WebSockets) pass through in p
 
 The program provides a `relay.Front`:
 
-- `decide(ask)` returns `.Answer { status, headers, body }`, `.Pass { to, key, headers, reply }`, or `.Later { key }`, which asks again about 250 ms later without keeping a thread. It may take as long as it needs, such as while a server starts.
+- `decide(ask)` returns `.Answer { status, headers, body }`, `.Pass { to, key, headers }`, or `.Later { key }`, which asks again about 250 ms later without keeping a thread. It may take as long as it needs, such as while a server starts.
+  A `.Pass` can also change the answer: `reply` adds headers, `defaults` adds those that the answer doesn't have, `hide` takes away headers by the start of their names, and `timing` adds to `Server-Timing`.
 - `failed(ask, key, sent)` decides again when the server couldn't be reached, or ended the connection without an answer (`sent`).
-- `ended(end)` reports each request that was passed on: its status, the bytes in both directions and how long it took.
+- `ended(end)` reports each request that was passed on: its status, the bytes in both directions and how long it took. A request whose client left before it was passed on is reported with status 0.
 
-[check/main.blood](check/main.blood) is a whole program: `relay.bind` gives the relay and a handle, `relay.run` runs it, and the threads that decide and report run `relay.work` and `relay.report` with the handle. `handle.stop()` lets requests in progress finish.
+[check/main.blood](check/main.blood) is a whole program: `relay.bind` gives the relay and a handle, `relay.run` runs it, and the threads that decide and report run `relay.work` and `relay.report` with the handle. `handle.stop()` lets requests in progress finish. `relay.adopt` is `relay.bind` for a socket that already listens.
 
-It also provides `relay.Peer`, which gives the address of a connection's client. That is a C call, so the program needs `ffi: Ffi { symbols: ["getpeername"] }`.
+It also provides `relay.Peer`, which gives the address of a connection's client, and `std.os.Libc`, which `relay.run` uses to connect to Unix sockets without waiting. Both need an `ffi` entry in the program's manifest, as in [check/package.blood](check/package.blood).
 
 ## What it does with a request
 
@@ -27,6 +28,9 @@ It also provides `relay.Peer`, which gives the address of a connection's client.
 ## Limits
 
 - No TLS or HTTP/2.
+- A server that takes a request and doesn't answer isn't timed out. The request waits until the server or the client closes its connection.
+- A request's head can have 1 MiB, or what `Config.max_head` says.
+- When a server's Unix socket has no room for another connection, the request tries again every 250 ms for up to `Config.connect_ms`, and then `failed` decides. This is on Linux; macOS refuses the connection at once.
 - A request whose body has begun to go to a server isn't passed on again: it gets a 502.
 
 ## Test

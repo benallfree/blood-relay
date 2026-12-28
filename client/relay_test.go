@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ import (
 
 var (
 	addr     string
+	sock     string
 	mu       sync.Mutex
 	said     []string
 	gone     atomic.Int64 // requests whose client left
@@ -125,7 +127,7 @@ func backend() http.Handler {
 
 func TestMain(m *testing.M) {
 	dir, _ := os.MkdirTemp("", "relay")
-	sock := filepath.Join(dir, "s")
+	sock = filepath.Join(dir, "s")
 	l, err := net.Listen("unix", sock)
 	if err != nil {
 		panic(err)
@@ -452,8 +454,87 @@ func TestMalformed(t *testing.T) {
 			t.Errorf("%s: %q", name, got)
 		}
 	}
-	if got := raw(t, "GET / HTTP/1.1\r\nHost: x.test\r\nX: "+strings.Repeat("a", 1<<20+70000)); !strings.HasPrefix(got, "HTTP/1.1 431 ") {
+	if got := raw(t, "GET / HTTP/1.1\r\nHost: x.test\r\nX: "+strings.Repeat("a", 2<<20+70000)); !strings.HasPrefix(got, "HTTP/1.1 431 ") {
 		t.Errorf("long head: %.100q", got)
+	}
+}
+
+func TestBigHead(t *testing.T) {
+	got := raw(t, "GET /big HTTP/1.1\r\nHost: answer.test\r\nConnection: close\r\nX: "+strings.Repeat("a", 3<<19)+"\r\n\r\n")
+	if !strings.HasPrefix(got, "HTTP/1.1 418 ") || !strings.HasSuffix(got, "GET /big") {
+		t.Errorf("%.100q", got)
+	}
+}
+
+// A server that has no room for another connection holds only its own requests.
+func TestFullServer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("elsewhere a full backlog refuses at once")
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	path := &syscall.SockaddrUnix{Name: sock + ".full"}
+	if err := syscall.Bind(fd, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Listen(fd, 1); err != nil {
+		t.Fatal(err)
+	}
+	waiting := 0
+	for ; waiting < 10; waiting++ {
+		c, _ := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+		syscall.SetNonblock(c, true)
+		defer syscall.Close(c)
+		if err := syscall.Connect(c, path); err == syscall.EAGAIN {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if waiting == 10 {
+		t.Fatal("the backlog never filled")
+	}
+	ask := func(got chan string) {
+		res, err := http.DefaultClient.Do(req("GET", "full.test", "/", nil))
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		got <- string(b)
+	}
+	began := time.Now()
+	first := make(chan string, 1)
+	go ask(first)
+	time.Sleep(100 * time.Millisecond)
+	if _, body := do(t, req("GET", "x.test", "/hints", nil)); body != "after" || time.Since(began) > time.Second {
+		t.Error("held another request:", body, time.Since(began))
+	}
+	if got := <-first; got != "failed full false\n" || time.Since(began) < 1500*time.Millisecond || time.Since(began) > 4*time.Second {
+		t.Errorf("%q after %v", got, time.Since(began))
+	}
+	second := make(chan string, 1)
+	go ask(second)
+	time.Sleep(400 * time.Millisecond)
+	for i := 0; i < waiting; i++ {
+		c, _, err := syscall.Accept(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		syscall.Close(c)
+	}
+	c, _, err := syscall.Accept(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(c)
+	syscall.Write(c, []byte("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nroom"))
+	if got := <-second; got != "room" {
+		t.Errorf("%q", got)
 	}
 }
 
