@@ -92,13 +92,13 @@ pub linear struct Relay {
 /// the threads that run [[work]] and [[report]].
 pub fn bind(address: std.sys.SocketAddr, move config: Config) -> (Relay, Handle) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
-    std.sys.Net.set_nonblocking(listener, true) ?? ()
     adopt(move listener, move config)?
 }
 
-/// The same with a socket that already listens and doesn't block.
+/// The same with a socket that already listens. It's made non-blocking.
 pub fn adopt(move listener: std.os.Fd, move config: Config) -> (Relay, Handle) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     errdefer { std.sys.Poll.close(mut poll) ?? () }
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, .of(.Readable))?
