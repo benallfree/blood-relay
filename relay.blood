@@ -48,7 +48,14 @@ pub enum Decision {
         headers: Vec<(str, str)> = []
         /// These are added to the answer.
         reply: Vec<(str, str)> = []
+        /// These are added too, except those that the answer has itself. A `Vary` is joined with the answer's.
+        defaults: Vec<(str, str)> = []
+        /// The answer's headers whose names begin with one of these, in lower case, are taken away.
+        hide: Vec<str> = []
     }
+    /// Call [[Front.failed]] with this key a moment later (250 ms), such as while a server restarts. No thread waits
+    /// for it.
+    Later { key: str }
 }
 
 /// An answer in plain text, as Go's http.Error writes it.
@@ -74,7 +81,8 @@ pub struct End {
 /// The program's side. The methods run on the threads of [[work]] and [[report]], several at once.
 pub service Front {
     fn decide(ask: Ask) -> Decision
-    /// `key`'s server couldn't be reached, or with `sent`, it ended the connection without an answer.
+    /// `key`'s server couldn't be reached, or with `sent`, it ended the connection without an answer. Also
+    /// called some time after a [[Decision.Later]].
     fn failed(ask: Ask, key: str, sent: bool) -> Decision
     /// Called once for each [[Decision.Pass]].
     fn ended(end: End)

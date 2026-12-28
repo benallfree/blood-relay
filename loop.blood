@@ -7,6 +7,8 @@ const TOKEN_LINES: u64 = 16
 const ROOM: u64 = 262144
 const PIECE: u64 = 65536
 const SWEEP_MS: u64 = 250
+/// How long a request waits after a `Later`. The next sweep after that asks about it.
+const LATER_MS: u64 = 125
 const LINGER_MS: u64 = 2000
 /// How long an answer may still take when the client has ended its side.
 const LAST_MS: u64 = 5000
@@ -62,6 +64,10 @@ priv struct Line {
     key: str = ""
     add: Vec<(str, str)> = []
     reply: Vec<(str, str)> = []
+    defaults: Vec<(str, str)> = []
+    hide: Vec<str> = []
+    /// Decided with `Later`: it is asked about again at `until`, with this key.
+    later: Option<str> = .None
     status: u16 = 0
     sent: u64 = 0
     received: u64 = 0
@@ -243,6 +249,13 @@ priv fn Relay.accept(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Poll, 
 
 /// Has waited too long.
 priv fn Relay.late(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.lines[slot].later is .Some(key) && !r.lines[slot].client_over {
+        let again = key.clone()
+        r.lines[slot].later = .None
+        r.lines[slot].until = 0
+        let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: again, sent: false })
+        return
+    }
     if r.lines[slot].step == .Connecting {
         r.close_app(slot)
         r.ask_again(slot, false)
@@ -299,7 +312,11 @@ priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { st
             r.told(slot, now)
             r.lines[slot].say(status, headers, body, now + r.config.idle_ms)
         }
-        .Pass { to, key, headers, reply } => {
+        .Later { key } => {
+            r.lines[slot].later = .Some(key.clone())
+            r.lines[slot].until = now + LATER_MS
+        }
+        .Pass { to, key, headers, reply, defaults, hide } => {
             if r.lines[slot].partly {
                 // Part of the body went to the server that failed, so it can't be sent again.
                 r.told(slot, now)
@@ -314,6 +331,8 @@ priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { st
             }
             r.lines[slot].add = headers.clone()
             r.lines[slot].reply = reply.clone()
+            r.lines[slot].defaults = defaults.clone()
+            r.lines[slot].hide = hide.clone()
             let done = match to {
                 .Socket { path } => {
                     match move (try std.sys.Unix.connect(path)) {
@@ -748,7 +767,24 @@ priv fn Line.answered(mut l: Line, n: u64, now: u64) -> bool {
     // The status line goes on as it is, with the version that this connection has.
     l.tx.push_str("HTTP/1.1")
     l.tx.push_bytes(head.view_range(8, line + 1))
-    pass_fields(head.view_of(), all, [], mut l.tx)
+    let kept: Vec<Field> = []
+    let more: Vec<(str, str)> = []
+    for f in all {
+        let low = std.text.ascii_lower_str(f.name)
+        if l.hide.find_index({ h => low.starts_with(h) }).is_none() { kept.push(f.clone()) }
+    }
+    for (n, v) in l.defaults {
+        let name = std.text.ascii_lower_str(n)
+        let same: Option<u64> = .None
+        for k in 0..kept.len() { if std.text.ascii_lower_str(kept[k].name) == name { same = .Some(k) } }
+        if same is .None { more.push((n.clone(), v.clone())) } else if name == "vary" {
+            let had = false
+            for f in kept { if std.text.ascii_lower_str(f.name) == name && (has_token(f.value, std.text.ascii_lower_str(v)) || has_token(f.value, "*")) { had = true } }
+            if !had { more.push((n.clone(), v.clone())) }
+        }
+    }
+    pass_fields(head.view_of(), kept, [], mut l.tx)
+    put_fields(more, mut l.tx)
     put_fields(l.reply, mut l.tx)
     if !l.keep || !l.request.over() { l.tx.push_str("Connection: close\r\n") } else if l.minor == 0 { l.tx.push_str("Connection: keep-alive\r\n") }
     if !l.request.over() { l.keep = false }

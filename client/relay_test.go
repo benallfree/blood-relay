@@ -43,6 +43,13 @@ func backend() http.Handler {
 		w.Header().Set("X-Chunked", fmt.Sprint(len(r.TransferEncoding) > 0))
 		w.Write(b)
 	})
+	m.HandleFunc("/two", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Two", "theirs")
+		w.Header().Set("X-Hidden-One", "1")
+		if v := r.URL.Query().Get("vary"); v != "" {
+			w.Header().Set("Vary", v)
+		}
+	})
 	m.HandleFunc("/head", func(w http.ResponseWriter, r *http.Request) {
 		for k, v := range r.Header {
 			fmt.Fprintf(w, "%s=%s\n", k, strings.Join(v, "|"))
@@ -497,5 +504,30 @@ func TestManyAtOnce(t *testing.T) {
 	t.Logf("5000 requests in %v", time.Since(began))
 	if wrong.Load() > 0 {
 		t.Error(wrong.Load(), "wrong")
+	}
+}
+
+func TestDefaultsAndHidden(t *testing.T) {
+	for given, want := range map[string]string{"": "Origin", "Accept": "Accept|Origin", "accept,+origin": "accept, origin", "*": "*"} {
+		res, _ := do(t, req("GET", "replied.test", "/two?vary="+given, nil))
+		h := res.Header
+		if got := strings.Join(h.Values("Vary"), "|"); got != want || strings.Join(h.Values("X-Two"), "|") != "theirs" || h.Get("X-Mine") != "yes" || h.Get("X-Hidden-One") != "" {
+			t.Errorf("%q: %v", given, h)
+		}
+	}
+}
+
+// A request decided about later, twice, and one whose client leaves meanwhile.
+func TestLater(t *testing.T) {
+	start := time.Now()
+	res, body := do(t, req("POST", "later.test", "/head", strings.NewReader("x")))
+	if took := time.Since(start); res.StatusCode != 200 || took < 200*time.Millisecond || took > 3*time.Second {
+		t.Error(res.StatusCode, took, body)
+	}
+	c, _ := net.Dial("tcp", addr)
+	io.WriteString(c, "GET /head HTTP/1.1\r\nHost: later.test\r\n\r\n")
+	c.Close()
+	if res, _ := do(t, req("GET", "h.test", "/head", nil)); res.StatusCode != 200 {
+		t.Error(res.StatusCode)
 	}
 }

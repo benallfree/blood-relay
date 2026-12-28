@@ -8,7 +8,7 @@ Bodies, streamed answers and upgraded connections (WebSockets) pass through in p
 
 The program provides a `relay.Front`:
 
-- `decide(ask)` returns `.Answer { status, headers, body }` or `.Pass { to, key, headers, reply }`. It may take as long as it needs, such as while a server starts.
+- `decide(ask)` returns `.Answer { status, headers, body }`, `.Pass { to, key, headers, reply }`, or `.Later { key }`, which asks again about 250 ms later without keeping a thread. It may take as long as it needs, such as while a server starts.
 - `failed(ask, key, sent)` decides again when the server couldn't be reached, or ended the connection without an answer (`sent`).
 - `ended(end)` reports each request that was passed on: its status, the bytes in both directions and how long it took.
 
