@@ -4,6 +4,49 @@ A reverse proxy for HTTP/1.1 in Blood. One thread handles every connection, and 
 
 Bodies, streamed answers and upgraded connections (WebSockets) pass through in pieces, with at most a few hundred KB of each waiting in memory.
 
+## Install
+
+Blood asks you to approve what the package's own dependencies may use. Add this to your `package.blood` first:
+
+```blood
+grants: [
+    Grant { via: ["relay", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["relay", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["relay", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["relay", "http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+Then install it from the command line or by hand.
+
+### Command line
+
+```bash
+blood pkg add github:benallfree/blood-relay@v0.1.1 --name relay --caps Clock,Fs,Net,Process,Random,Scheduler --allow-ffi
+```
+
+This adds the package to `package.blood` and records the exact commit in `package.lock`.
+
+### By hand
+
+Add this to `package.blood`, next to the `grants`:
+
+```blood
+deps: [
+    Dep {
+        name: "relay"
+        source: .Git {
+            url: "https://github.com/benallfree/blood-relay.git"
+            tag: "v0.1.1"
+        }
+        caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        allow_ffi: true
+    }
+]
+```
+
+Then run `blood pkg lock`.
+
 ## Use
 
 The program provides a `relay.Front`:
