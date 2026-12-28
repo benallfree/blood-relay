@@ -116,6 +116,21 @@ pub fn Handle.release(move h: Handle) {
     waker.release()
 }
 
+/// Ends a relay that won't run.
+pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll } {
+    let Relay { jobs, ends, listener, poll, lines, .. } = move r
+    jobs.release()
+    ends.release()
+    for l in move lines {
+        let Line { client, app, .. } = move l
+        drop_link(move client)
+        drop_link(move app)
+    }
+    let q = move poll
+    std.sys.Poll.close(mut q) ?? ()
+    std.sys.Net.close_quiet(move listener)
+}
+
 pub fn Relay.port(r: Relay) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(r.listener) ?? 0 }
 
 /// Runs until [[Handle.stop]], with the handle that came with it.
