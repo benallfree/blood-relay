@@ -17,7 +17,7 @@ pub struct Ask {
     pub host: str
     /// In the order they were sent, with their names as they were sent.
     pub headers: Vec<(str, str)>
-    /// The address the connection came from, without the port.
+    /// The address the connection came from, as the program's [[Peer]] writes it.
     pub peer: str
     pub upgrade: bool = false
 }
@@ -78,6 +78,13 @@ pub service Front {
     fn failed(ask: Ask, key: str, sent: bool) -> Decision
     /// Called once for each [[Decision.Pass]].
     fn ended(end: End)
+}
+
+/// Who is at the other end of a client's connection. Blood's own function for that is a C call, for which a package
+/// needs a permission of its own.
+pub service Peer {
+    /// The address as [[Ask.peer]] has it.
+    fn address(fd: std.os.Fd) -> str
 }
 
 pub struct Config {

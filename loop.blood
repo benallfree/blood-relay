@@ -119,7 +119,7 @@ pub fn Handle.release(move h: Handle) {
 pub fn Relay.port(r: Relay) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(r.listener) ?? 0 }
 
 /// Runs until [[Handle.stop]], with the handle that came with it.
-pub fn Relay.run(move r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc } {
+pub fn Relay.run(move r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, Peer } {
     let relay = move r
     relay.turns(handle)
     let Relay { jobs, ends, listener, poll, lines, .. } = move relay
@@ -142,7 +142,7 @@ priv fn drop_link(move l: Link) needs { std.sys.Net } { match move l { .Live { f
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 
-priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc } {
+priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, Peer } {
     let events = Vec.new<std.sys.PollEvent>()
     let sweep = now_ms() + SWEEP_MS
     let stop_at: u64 = 0
@@ -195,7 +195,7 @@ priv fn Relay.listen(mut r: Relay, on: bool) needs { std.sys.Poll } {
     if on { std.sys.Poll.register_fd(mut r.poll, r.listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, .of(.Readable)) ?? () } else { std.sys.Poll.deregister_fd(mut r.poll, r.listener.borrow()) ?? () }
 }
 
-priv fn Relay.accept(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+priv fn Relay.accept(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Poll, Peer } {
     for _ in 0..64 {
         if r.open >= r.config.max_connections {
             r.listen(false)
@@ -203,8 +203,7 @@ priv fn Relay.accept(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Poll, 
         }
         match move (try std.sys.Net.accept_nonblocking(r.listener)) {
             .Ok(fd) => {
-                let ip = std.os.peer_addr(fd) ?? 0
-                let peer = "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
+                let peer = Peer.address(fd)
                 let slot = r.free.pop() ?? r.lines.len_linear()
                 let turn: u32 = if slot < r.lines.len_linear() { (r.lines[slot].turn + 1) & 0x7fffffff } else { 1 }
                 let line = Line { client: .Live { fd }, turn, peer, rx: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), to_app: std.bytes.Bytes.new(), from_app: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), until: now + r.config.head_ms }

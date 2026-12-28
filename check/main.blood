@@ -23,11 +23,18 @@ layer Rules(socket: str, address: str): relay.Front needs { std.sys.Stdio, std.s
     }
 }
 
+layer Ipv4: relay.Peer needs { std.os.Libc } {
+    fn address(fd: std.os.Fd) -> str {
+        let ip = std.os.peer_addr(fd) ?? 0
+        "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
+    }
+}
+
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? () }
 
-pub fn main() { provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } { run(std.os.args()) } }
+pub fn main() { provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } { provide { Ipv4 } { run(std.os.args()) } } }
 
-priv fn run(args: [str]) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio, std.sys.Signals } {
+priv fn run(args: [str]) needs { std.tasks.Tasks, relay.Peer, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio, std.sys.Signals } {
     let words: Vec<str> = []
     for a in args { words.push(a.clone()) }
     let n = words.len()

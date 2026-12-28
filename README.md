@@ -14,7 +14,7 @@ The program provides a `relay.Front`:
 
 [check/main.blood](check/main.blood) is a whole program: `relay.bind` gives the relay and a handle, `relay.run` runs it, and the threads that decide and report run `relay.work` and `relay.report` with the handle. `handle.stop()` lets requests in progress finish.
 
-A program needs `ffi: Ffi { symbols: ["getpeername"] }`, because the client's address comes from a C call.
+It also provides `relay.Peer`, which gives the address of a connection's client. That is a C call, so the program needs `ffi: Ffi { symbols: ["getpeername"] }`.
 
 ## What it does with a request
 
@@ -26,7 +26,7 @@ A program needs `ffi: Ffi { symbols: ["getpeername"] }`, because the client's ad
 
 ## Limits
 
-- No TLS, HTTP/2 or IPv6 clients.
+- No TLS or HTTP/2.
 - A request whose body has begun to go to a server isn't passed on again: it gets a 502.
 
 ## Test
