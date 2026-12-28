@@ -1,0 +1,772 @@
+namespace relay
+
+const TOKEN_LISTENER: u64 = 1
+const TOKEN_WAKE: u64 = 2
+const TOKEN_LINES: u64 = 16
+/// How much waits in memory in each direction before its sender has to wait.
+const ROOM: u64 = 262144
+const PIECE: u64 = 65536
+const SWEEP_MS: u64 = 250
+const LINGER_MS: u64 = 2000
+/// How long an answer may still take when the client has ended its side.
+const LAST_MS: u64 = 5000
+const ROUNDS: u64 = 16
+
+priv enum Link { Gone, Live { fd: std.os.Fd } }
+
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// Waits for a request.
+    Head
+    Deciding
+    Connecting
+    Passing
+    /// Passes everything on in both directions, after an upgrade.
+    Raw
+    /// The answer is complete and only has to be written.
+    Answering
+    /// Reads until the client closes, so that a reset doesn't take the answer from it.
+    Linger
+}
+
+/// One client's connection.
+priv struct Line {
+    client: Link
+    app: Link = .Gone
+    turn: u32
+    peer: str
+    step: Step = .Head
+    /// What came from the client, and of the current request its head.
+    rx: std.bytes.Bytes
+    seen: u64 = 0
+    head: std.bytes.Bytes
+    asked: Vec<Ask> = []
+    minor: u8 = 1
+    keep: bool = true
+    /// The rest of the request's body, and of the answer's.
+    request: Body = Body {}
+    answer: Body = Body {}
+    headed: bool = false
+    to_app: std.bytes.Bytes
+    app_at: u64 = 0
+    /// The app has stopped reading.
+    deaf: bool = false
+    from_app: std.bytes.Bytes
+    app_seen: u64 = 0
+    tx: std.bytes.Bytes
+    tx_at: u64 = 0
+    /// What was decided: only while `owed`, when an [[End]] has to be reported.
+    owed: bool = false
+    /// Part of the request's body has gone to an app.
+    partly: bool = false
+    key: str = ""
+    add: Vec<(str, str)> = []
+    reply: Vec<(str, str)> = []
+    status: u16 = 0
+    sent: u64 = 0
+    received: u64 = 0
+    began: u64 = 0
+    first: u64 = 0
+    /// When it has waited too long; 0 is never.
+    until: u64 = 0
+    client_over: bool = false
+    app_over: bool = false
+    client_armed: Option<std.sys.Interest> = .None
+    app_armed: Option<std.sys.Interest> = .None
+    again: bool = false
+}
+
+pub linear struct Relay {
+    priv config: Config
+    priv jobs: std.sync.Sink<Job>
+    priv ends: std.sync.Sink<End>
+    priv listener: std.os.Fd
+    priv poll: std.sys.Poller
+    priv lines: Vec<Line>
+    priv free: Vec<u64>
+    priv open: u64
+    priv listening: bool
+}
+
+/// Listens on an address such as `127.0.0.1:8090`. Clients that connect before [[Relay.run]] wait. The handle goes to
+/// the threads that run [[work]] and [[report]].
+pub fn bind(address: std.sys.SocketAddr, move config: Config) -> (Relay, Handle) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    adopt(move listener, move config)?
+}
+
+/// The same with a socket that already listens and doesn't block.
+pub fn adopt(move listener: std.os.Fd, move config: Config) -> (Relay, Handle) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move listener)
+    let poll = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, .of(.Readable))?
+    let waker = poll.waker(std.sys.Token { raw: TOKEN_WAKE })?
+    let handle = Handle { jobs: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>(), ends: std.sync.Channel.unbounded<End>(), stops: std.sync.Channel.unbounded<bool>(), waker }
+    (Relay { config, jobs: handle.jobs.sink(), ends: handle.ends.sink(), listener, poll, lines: Vec.new_linear<Line>(), free: [], open: 0, listening: true }, handle)
+}
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { jobs, done, ends, stops, waker } = move h
+    jobs.release()
+    done.release()
+    ends.release()
+    stops.release()
+    waker.release()
+}
+
+pub fn Relay.port(r: Relay) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(r.listener) ?? 0 }
+
+/// Runs until [[Handle.stop]], with the handle that came with it.
+pub fn Relay.run(move r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc } {
+    let relay = move r
+    relay.turns(handle)
+    let Relay { jobs, ends, listener, poll, lines, .. } = move relay
+    jobs.release()
+    ends.release()
+    // The threads that decide and report end after what waits for them.
+    handle.jobs.close()
+    handle.ends.close()
+    for l in move lines {
+        let Line { client, app, .. } = move l
+        drop_link(move client)
+        drop_link(move app)
+    }
+    let q = move poll
+    std.sys.Poll.close(mut q) ?? ()
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn drop_link(move l: Link) needs { std.sys.Net } { match move l { .Live { fd } => std.sys.Net.close_quiet(move fd), .Gone => () } }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn Relay.turns(mut r: Relay, handle: Handle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc } {
+    let events = Vec.new<std.sys.PollEvent>()
+    let sweep = now_ms() + SWEEP_MS
+    let stop_at: u64 = 0
+    let busy: Vec<u64> = []
+    loop {
+        let wait: Option<u64> = if !busy.is_empty() { .Some(0) } else if r.open > 0 || stop_at > 0 || !r.listening { .Some(SWEEP_MS * 1000000) } else { .None }
+        let _ = try std.sys.Poll.wait(mut r.poll, mut events, wait)
+        let now = now_ms()
+        let ready = std.mem.take<Vec<u64>>(mut busy)
+        for e in events {
+            if e.token.raw == TOKEN_LISTENER {
+                if stop_at == 0 { r.accept(now) }
+                continue
+            }
+            if e.token.raw < TOKEN_LINES { continue }
+            let n = (e.token.raw & 0xffffffff) - TOKEN_LINES
+            let slot = n / 2
+            if slot >= r.lines.len_linear() || r.lines[slot].turn.to_u64() != e.token.raw >> 32 || r.lines[slot].client is .Gone { continue }
+            if n % 2 == 1 && r.lines[slot].step == .Connecting && (e.writable || e.hangup || e.error) { r.connected(slot, now) }
+            if !ready.contains(slot) { ready.push(slot) }
+        }
+        while handle.done.try_recv() is .Ok(d) {
+            let slot = d.id.slot.to_u64()
+            if r.lines[slot].turn != d.id.turn || r.lines[slot].client is .Gone || r.lines[slot].step != .Deciding { continue }
+            r.decided(slot, d.what, now)
+            if !ready.contains(slot) { ready.push(slot) }
+        }
+        while handle.stops.try_recv() is .Ok(_) {
+            if stop_at > 0 { return }
+            stop_at = now + r.config.drain_ms
+            r.listen(false)
+        }
+        for slot in ready { if r.turn(slot, now, stop_at > 0) { busy.push(slot) } }
+        if now >= sweep || stop_at > 0 {
+            sweep = now + SWEEP_MS
+            for slot in 0..r.lines.len_linear() {
+                if r.lines[slot].client is .Gone { continue }
+                let idle = r.lines[slot].step == .Head && r.lines[slot].rx.is_empty()
+                if stop_at > 0 && idle { r.end(slot, now) } else if r.lines[slot].until > 0 && now >= r.lines[slot].until { r.late(slot, now) }
+            }
+            if stop_at == 0 && !r.listening && r.open < r.config.max_connections { r.listen(true) }
+        }
+        if stop_at > 0 && (r.open == 0 || now >= stop_at) { return }
+    }
+}
+
+priv fn Relay.listen(mut r: Relay, on: bool) needs { std.sys.Poll } {
+    if r.listening == on { return }
+    r.listening = on
+    if on { std.sys.Poll.register_fd(mut r.poll, r.listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, .of(.Readable)) ?? () } else { std.sys.Poll.deregister_fd(mut r.poll, r.listener.borrow()) ?? () }
+}
+
+priv fn Relay.accept(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0..64 {
+        if r.open >= r.config.max_connections {
+            r.listen(false)
+            return
+        }
+        match move (try std.sys.Net.accept_nonblocking(r.listener)) {
+            .Ok(fd) => {
+                let ip = std.os.peer_addr(fd) ?? 0
+                let peer = "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
+                let slot = r.free.pop() ?? r.lines.len_linear()
+                let turn: u32 = if slot < r.lines.len_linear() { (r.lines[slot].turn + 1) & 0x7fffffff } else { 1 }
+                let line = Line { client: .Live { fd }, turn, peer, rx: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), to_app: std.bytes.Bytes.new(), from_app: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), until: now + r.config.head_ms }
+                if slot == r.lines.len_linear() { r.lines.push_linear(move line) } else {
+                    let Line { client, app, .. } = std.mem.replace<Line>(mut r.lines[slot], move line)
+                    drop_link(move client)
+                    drop_link(move app)
+                }
+                r.open += 1
+                r.arm(slot)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                if e.kind is .Other { code } && code == std.os.ECONNABORTED { continue }
+                // Too many open files, for one. The sweep listens again.
+                r.listen(false)
+                return
+            }
+        }
+    }
+}
+
+/// Has waited too long.
+priv fn Relay.late(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.lines[slot].step == .Connecting {
+        r.close_app(slot)
+        r.ask_again(slot, false)
+        return
+    }
+    r.end(slot, now)
+}
+
+/// Ends a connection at once.
+priv fn Relay.end(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    r.told(slot, now)
+    r.close_app(slot)
+    if r.lines[slot].client is .Live { fd } {
+        if r.lines[slot].client_armed.is_some() { std.sys.Poll.deregister_fd(mut r.poll, fd.borrow()) ?? () }
+        r.lines[slot].client_armed = .None
+    }
+    drop_link(std.mem.replace<Link>(mut r.lines[slot].client, .Gone))
+    r.lines[slot].rx = std.bytes.Bytes.new()
+    r.lines[slot].head = std.bytes.Bytes.new()
+    r.lines[slot].tx = std.bytes.Bytes.new()
+    r.free.push(slot)
+    r.open -= 1
+}
+
+priv fn Relay.close_app(mut r: Relay, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.lines[slot].app is .Live { fd } { if r.lines[slot].app_armed.is_some() { std.sys.Poll.deregister_fd(mut r.poll, fd.borrow()) ?? () } }
+    r.lines[slot].app_armed = .None
+    drop_link(std.mem.replace<Link>(mut r.lines[slot].app, .Gone))
+    r.lines[slot].to_app = std.bytes.Bytes.new()
+    r.lines[slot].from_app = std.bytes.Bytes.new()
+    r.lines[slot].app_at = 0
+    r.lines[slot].app_seen = 0
+    r.lines[slot].deaf = false
+    r.lines[slot].app_over = false
+}
+
+/// Reports how the request ended.
+priv fn Relay.told(mut r: Relay, slot: u64, now: u64) {
+    if !r.lines[slot].owed { return }
+    r.lines[slot].owed = false
+    let l = r.lines[slot]
+    let _ = r.ends.try_send(End { id: Id { slot: slot.to_u32(), turn: l.turn }, key: l.key.clone(), status: l.status, sent: l.sent, received: l.received, first_ms: if l.first > 0 { l.first - l.began } else { now - l.began }, ms: now - l.began })
+}
+
+priv fn Relay.ask_again(mut r: Relay, slot: u64, sent: bool) {
+    r.lines[slot].step = .Deciding
+    r.lines[slot].until = 0
+    let _ = r.jobs.try_send(.Failed { ask: r.lines[slot].asked[0].clone(), key: r.lines[slot].key.clone(), sent })
+}
+
+priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    match d {
+        .Answer { status, headers, body } => {
+            r.told(slot, now)
+            r.lines[slot].say(status, headers, body, now + r.config.idle_ms)
+        }
+        .Pass { to, key, headers, reply } => {
+            if r.lines[slot].partly {
+                // Part of the body went to the server that failed, so it can't be sent again.
+                r.told(slot, now)
+                r.lines[slot].say(502, [("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str("Bad Gateway\n"), now + r.config.idle_ms)
+                return
+            }
+            // A request that is passed on again is still the same one for its reports.
+            if !r.lines[slot].owed || r.lines[slot].key != key {
+                r.told(slot, now)
+                r.lines[slot].owed = true
+                r.lines[slot].key = key.clone()
+            }
+            r.lines[slot].add = headers.clone()
+            r.lines[slot].reply = reply.clone()
+            let done = match to {
+                .Socket { path } => {
+                    match move (try std.sys.Unix.connect(path)) {
+                        .Ok(fd) => {
+                            std.sys.Net.set_nonblocking(fd, true) ?? ()
+                            drop_link(std.mem.replace<Link>(mut r.lines[slot].app, .Live { fd }))
+                            true
+                        }
+                        .Err(_) => {
+                            r.ask_again(slot, false)
+                            return
+                        }
+                    }
+                }
+                .Address { text } => {
+                    let .Some(at) = opt_address(text) else {
+                        r.ask_again(slot, false)
+                        return
+                    }
+                    match move (try std.sys.Net.connect_start(at)) {
+                        .Ok(.Connected { fd }) => {
+                            drop_link(std.mem.replace<Link>(mut r.lines[slot].app, .Live { fd }))
+                            true
+                        }
+                        .Ok(.InProgress { fd }) => {
+                            drop_link(std.mem.replace<Link>(mut r.lines[slot].app, .Live { fd }))
+                            false
+                        }
+                        .Err(_) => {
+                            r.ask_again(slot, false)
+                            return
+                        }
+                    }
+                }
+            }
+            if done { r.lines[slot].begin(now) } else {
+                r.lines[slot].step = .Connecting
+                r.lines[slot].until = now + r.config.connect_ms
+            }
+        }
+    }
+}
+
+priv fn opt_address(text: str) -> Option<std.sys.SocketAddr> { match try std.sys.SocketAddr.parse(text) { .Ok(a) => .Some(a), .Err(_) => .None } }
+
+priv fn Relay.connected(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let good = if r.lines[slot].app is .Live { fd } { (try std.sys.Net.connect_finish(fd)).is_ok() } else { false }
+    if good { r.lines[slot].begin(now) } else {
+        r.close_app(slot)
+        r.ask_again(slot, false)
+    }
+}
+
+/// Sends the request's head.
+priv fn Line.begin(mut l: Line, now: u64) {
+    l.step = .Passing
+    l.headed = false
+    l.until = 0
+    l.first = 0
+    let ask = l.asked[0]
+    let start: u64 = 0
+    while start < l.head.len() && l.head.byte(start) != '\n' { start += 1 }
+    let out = std.bytes.Bytes.with_capacity(l.head.len() + 256)
+    out.push_str("${ask.method} ${ask.target} HTTP/1.${l.minor}\r\n")
+    let all = fields(l.head.view_of(), start + 1, l.head.len())
+    pass_fields(l.head.view_of(), all, l.add, mut out)
+    put_fields(l.add, mut out)
+    if ask.upgrade { out.push_str("Connection: Upgrade\r\nUpgrade: ${ask.header("upgrade") ?? ""}\r\n\r\n") } else { out.push_str("Connection: close\r\n\r\n") }
+    l.to_app = out
+    l.app_at = 0
+}
+
+/// Answers the request itself.
+priv fn Line.say(mut l: Line, status: u16, headers: Vec<(str, str)>, body: Vec<u8>, until: u64) {
+    if !l.request.over() || l.client_over { l.keep = false }
+    let head_only = l.asked.len() > 0 && l.asked[0].method == "HEAD"
+    l.tx.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    put_fields(headers, mut l.tx)
+    if status >= 200 && status != 204 && status != 304 { l.tx.push_str("Content-Length: ${body.len()}\r\n") }
+    if !l.keep { l.tx.push_str("Connection: close\r\n") } else if l.minor == 0 { l.tx.push_str("Connection: keep-alive\r\n") }
+    l.tx.push_str("\r\n")
+    if !head_only { l.tx.push_bytes(body) }
+    l.step = .Answering
+    l.until = until
+}
+
+/// Continues a connection as far as it goes. Returns whether it stopped only to let others have a turn.
+priv fn Relay.turn(mut r: Relay, slot: u64, now: u64, stopping: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if r.lines[slot].client is .Gone { return false }
+    let left = ROUNDS
+    loop {
+        let moved = r.lines[slot].read()
+        let went = r.advance(slot, now, stopping)
+        if went is .None { return false }
+        if went == .Some(true) { moved = true }
+        match r.lines[slot].write() {
+            .None => {
+                r.end(slot, now)
+                return false
+            }
+            .Some(true) => { moved = true }
+            .Some(false) => ()
+        }
+        if !moved { break }
+        if r.lines[slot].step == .Passing || r.lines[slot].step == .Raw { r.lines[slot].until = if r.lines[slot].waits() { now + r.config.idle_ms } else { 0 } }
+        left -= 1
+        if left == 0 {
+            r.arm(slot)
+            return true
+        }
+    }
+    r.arm(slot)
+    false
+}
+
+/// Whether it waits for bytes that have to come or go.
+priv fn Line.waits(l: Line) -> bool { l.tx.len() > l.tx_at || l.to_app.len() > l.app_at || (l.step == .Passing && !l.request.over()) }
+
+priv fn Line.wants_client(l: Line, max_head: u64) -> bool { !l.client_over && l.rx.len() < (if l.step == .Head { max_head + PIECE } else { ROOM }) && l.to_app.len() - l.app_at < ROOM }
+priv fn Line.wants_app(l: Line) -> bool { l.app is .Live { .. } && !l.app_over && (l.step == .Passing || l.step == .Raw) && l.from_app.len() < ROOM * 5 && l.tx.len() - l.tx_at < ROOM }
+
+/// Reads what has come.
+priv fn Line.read(mut l: Line) -> bool needs { std.sys.Net } {
+    let moved = false
+    if l.wants_client(1048576) { if l.client is .Live { fd } {
+        match try std.sys.Net.recv_upto(fd, mut l.rx, PIECE) {
+            .Ok(n) => {
+                moved = true
+                if n == 0 { l.client_over = true }
+            }
+            .Err(e) => { if !(e.kind is .WouldBlock) {
+                l.client_over = true
+                moved = true
+            } }
+        }
+    } }
+    if l.wants_app() { if l.app is .Live { fd } {
+        match try std.sys.Net.recv_upto(fd, mut l.from_app, PIECE) {
+            .Ok(n) => {
+                moved = true
+                if n == 0 { l.app_over = true }
+            }
+            .Err(e) => { if !(e.kind is .WouldBlock) {
+                l.app_over = true
+                moved = true
+            } }
+        }
+    } }
+    moved
+}
+
+/// Writes what waits. Returns nothing when the client is gone.
+priv fn Line.write(mut l: Line) -> Option<bool> needs { std.sys.Net } {
+    let moved = false
+    if l.tx.len() > l.tx_at { if l.client is .Live { fd } {
+        match try std.sys.Net.send_from(fd, l.tx, l.tx_at) {
+            .Ok(n) => {
+                l.tx_at += n
+                moved = n > 0
+            }
+            .Err(e) => { if !(e.kind is .WouldBlock) { return .None } }
+        }
+        if l.tx_at == l.tx.len() {
+            l.tx.clear()
+            l.tx_at = 0
+        }
+    } }
+    if l.to_app.len() > l.app_at && l.step != .Connecting { if l.app is .Live { fd } {
+        if l.deaf { l.app_at = l.to_app.len() } else {
+            match try std.sys.Net.send_from(fd, l.to_app, l.app_at) {
+                .Ok(n) => {
+                    l.app_at += n
+                    if n > 0 { moved = true }
+                }
+                // It may have answered without reading everything.
+                .Err(e) => { if !(e.kind is .WouldBlock) {
+                    l.deaf = true
+                    moved = true
+                } }
+            }
+        }
+        if l.app_at == l.to_app.len() {
+            l.to_app.clear()
+            l.app_at = 0
+        }
+    } }
+    .Some(moved)
+}
+
+/// Moves what was read towards where it goes. Returns whether anything changed, or nothing when the connection has ended.
+priv fn Relay.advance(mut r: Relay, slot: u64, now: u64, stopping: bool) -> Option<bool> needs { std.sys.Net, std.sys.Poll } {
+    if r.lines[slot].client_over {
+        let step = r.lines[slot].step
+        if step == .Head || step == .Linger || step == .Raw || ((step == .Passing || step == .Deciding) && !r.lines[slot].request.over()) {
+            r.end(slot, now)
+            return .None
+        }
+        r.lines[slot].keep = false
+        if step != .Answering && r.lines[slot].until == 0 { r.lines[slot].until = now + LAST_MS }
+    }
+    match r.lines[slot].step {
+        .Head => .Some(r.read_head(slot, now))
+        .Deciding | .Connecting => .Some(false)
+        .Linger => {
+            r.lines[slot].rx.clear()
+            .Some(false)
+        }
+        .Answering => {
+            if r.lines[slot].tx.len() > r.lines[slot].tx_at { return .Some(false) }
+            if !r.lines[slot].keep || stopping {
+                let gone = if r.lines[slot].client is .Live { fd } { (try std.sys.Net.shutdown_write(fd)).is_err() } else { true }
+                if gone || r.lines[slot].client_over {
+                    r.end(slot, now)
+                    return .None
+                }
+                r.lines[slot].step = .Linger
+                r.lines[slot].until = now + LINGER_MS
+                return .Some(true)
+            }
+            r.lines[slot].next(now + r.config.idle_ms)
+            .Some(true)
+        }
+        .Raw => {
+            if r.lines[slot].app_over && r.lines[slot].from_app.is_empty() && r.lines[slot].tx.len() == r.lines[slot].tx_at {
+                r.end(slot, now)
+                return .None
+            }
+            .Some(r.lines[slot].pass_raw())
+        }
+        .Passing => r.pass(slot, now)
+    }
+}
+
+priv fn Line.next(mut l: Line, until: u64) {
+    l.step = .Head
+    l.until = until
+    l.seen = 0
+    l.asked = []
+    l.status = 0
+    l.sent = 0
+    l.received = 0
+    l.partly = false
+}
+
+priv fn Line.pass_raw(mut l: Line) -> bool {
+    let moved = false
+    if !l.rx.is_empty() && l.to_app.len() - l.app_at < ROOM {
+        l.received += l.rx.len()
+        l.to_app.push_bytes(l.rx.view_of())
+        l.rx.clear()
+        moved = true
+    }
+    if !l.from_app.is_empty() && l.tx.len() - l.tx_at < ROOM {
+        l.sent += l.from_app.len()
+        l.tx.push_bytes(l.from_app.view_of())
+        l.from_app.clear()
+        moved = true
+    }
+    moved
+}
+
+priv fn Relay.read_head(mut r: Relay, slot: u64, now: u64) -> bool {
+    let skip: u64 = 0
+    while skip < r.lines[slot].rx.len() && (r.lines[slot].rx.byte(skip) == '\r' || r.lines[slot].rx.byte(skip) == '\n') { skip += 1 }
+    if skip > 0 { r.lines[slot].rx.consume(skip) }
+    if r.lines[slot].rx.is_empty() { return false }
+    let fresh = r.lines[slot].seen == 0
+    let seen = r.lines[slot].seen
+    let end = head_end(r.lines[slot].rx.view_of(), mut seen)
+    r.lines[slot].seen = seen
+    let limits = http.ConnLimits { max_head: r.config.max_head, max_headers: r.config.max_headers, max_body: 9223372036854775807 }
+    let until = now + r.config.idle_ms
+    let .Some(n) = end else {
+        if r.lines[slot].rx.len() > r.config.max_head {
+            r.lines[slot].refuse(431, until)
+            return true
+        }
+        if fresh { r.lines[slot].until = now + r.config.head_ms }
+        return false
+    }
+    r.lines[slot].began = now
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(r.lines[slot].rx.view_range(0, n))
+    r.lines[slot].rx.consume(n)
+    r.lines[slot].seen = 0
+    let parsed = match try http.parse_head(head.view_of(), n, limits) {
+        .Ok(p) => p
+        .Err(e) => {
+            r.lines[slot].refuse(e.status, until)
+            return true
+        }
+    }
+    let line: u64 = 0
+    while head.byte(line) != '\n' { line += 1 }
+    let headers: Vec<(str, str)> = []
+    for f in fields(head.view_of(), line + 1, n) { headers.push((f.name.clone(), f.value.clone())) }
+    let ask = Ask { id: Id { slot: slot.to_u32(), turn: r.lines[slot].turn }, method: http.method_name(parsed.method), target: http.target(head.view_of(), parsed), host: "", headers, peer: r.lines[slot].peer.clone(), upgrade: parsed.is_upgrade() }
+    ask.host = ask.header("host") ?? ""
+    r.lines[slot].minor = parsed.minor
+    r.lines[slot].keep = parsed.keep_alive
+    r.lines[slot].request = if ask.upgrade { Body {} } else if parsed.chunked { Body.chunks() } else { Body.length(parsed.content_length) }
+    r.lines[slot].head = head
+    r.lines[slot].asked = [ask.clone()]
+    r.lines[slot].step = .Deciding
+    r.lines[slot].until = 0
+    let _ = r.jobs.try_send(.Decide { ask })
+    true
+}
+
+/// Answers a request that can't be read.
+priv fn Line.refuse(mut l: Line, status: u16, until: u64) {
+    l.keep = false
+    l.rx.clear()
+    l.say(status, [("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str("$status ${http.reason(status)}"), until)
+}
+
+/// Passes on the rest of the request and what the app answers.
+priv fn Relay.pass(mut r: Relay, slot: u64, now: u64) -> Option<bool> needs { std.sys.Net, std.sys.Poll } {
+    let moved = false
+    if !r.lines[slot].request.over() && !r.lines[slot].rx.is_empty() && r.lines[slot].to_app.len() - r.lines[slot].app_at < ROOM {
+        let body = r.lines[slot].request
+        let taken = body.take(r.lines[slot].rx.view_of())
+        let .Some(n) = taken else {
+            if r.lines[slot].headed {
+                r.end(slot, now)
+                return .None
+            }
+            r.told(slot, now)
+            r.close_app(slot)
+            r.lines[slot].refuse(400, now + r.config.idle_ms)
+            return .Some(true)
+        }
+        r.lines[slot].request = body
+        if !r.lines[slot].deaf { r.lines[slot].push_app(n) }
+        if n > 0 { r.lines[slot].partly = true }
+        r.lines[slot].rx.consume(n)
+        r.lines[slot].received = body.seen
+        moved = true
+    }
+    while !r.lines[slot].headed {
+        let seen = r.lines[slot].app_seen
+        let end = head_end(r.lines[slot].from_app.view_of(), mut seen)
+        r.lines[slot].app_seen = seen
+        let .Some(n) = end else {
+            if !r.lines[slot].app_over && r.lines[slot].from_app.len() <= r.config.max_head { return .Some(moved) }
+            // What the client has sent of a body is gone, so the request can only be passed on again without one.
+            r.close_app(slot)
+            r.ask_again(slot, true)
+            return .Some(true)
+        }
+        moved = true
+        if !r.lines[slot].answered(n, now) {
+            r.close_app(slot)
+            r.ask_again(slot, true)
+            return .Some(true)
+        }
+        if r.lines[slot].step == .Raw { return .Some(true) }
+    }
+    if !r.lines[slot].answer.over() && !r.lines[slot].from_app.is_empty() {
+        let body = r.lines[slot].answer
+        let .Some(n) = body.take(r.lines[slot].from_app.view_of()) else {
+            r.end(slot, now)
+            return .None
+        }
+        r.lines[slot].answer = body
+        r.lines[slot].push_client(n)
+        r.lines[slot].from_app.consume(n)
+        r.lines[slot].sent = body.seen
+        moved = true
+    }
+    if r.lines[slot].answer.over() || (r.lines[slot].app_over && r.lines[slot].answer.kind == .UntilEnd) {
+        r.told(slot, now)
+        r.close_app(slot)
+        if !r.lines[slot].request.over() { r.lines[slot].keep = false }
+        r.lines[slot].step = .Answering
+        r.lines[slot].until = now + r.config.idle_ms
+        return .Some(true)
+    }
+    if r.lines[slot].app_over {
+        // Cut off: the client has to notice, so its connection ends without the rest.
+        let _ = r.lines[slot].write()
+        r.end(slot, now)
+        return .None
+    }
+    .Some(moved)
+}
+
+priv fn Line.push_app(mut l: Line, n: u64) { l.to_app.push_bytes(l.rx.view_range(0, n)) }
+priv fn Line.push_client(mut l: Line, n: u64) { l.tx.push_bytes(l.from_app.view_range(0, n)) }
+
+/// Reads the answer's head, `n` bytes, and passes it on. Returns whether it is one.
+priv fn Line.answered(mut l: Line, n: u64, now: u64) -> bool {
+    let line: u64 = 0
+    while l.from_app.byte(line) != '\n' { line += 1 }
+    let .Some(status) = read_status(l.from_app.view_range(0, line)) else { return false }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(l.from_app.view_range(0, n))
+    l.from_app.consume(n)
+    l.app_seen = 0
+    let all = fields(head.view_of(), line + 1, n)
+    if status == 101 {
+        if !l.asked[0].upgrade { return false }
+        l.status = status
+        l.first = now
+        l.headed = true
+        l.keep = false
+        l.tx.push_bytes(head.view_of())
+        l.step = .Raw
+        l.until = 0
+        return true
+    }
+    if status < 200 {
+        if l.minor > 0 { l.tx.push_bytes(head.view_of()) }
+        return true
+    }
+    l.answer = if !may_have_body(status, l.asked[0].method) { Body {} } else { Body.until_end() }
+    if !l.answer.over() {
+        for f in all {
+            let low = std.text.ascii_lower_str(f.name)
+            if low == "transfer-encoding" {
+                if std.text.ascii_lower_str(f.value) != "chunked" { return false }
+                l.answer = Body.chunks()
+                break
+            }
+            if low == "content-length" { l.answer = Body.length(std.num.parse_u64(f.value) ?? return false) }
+        }
+    }
+    if l.answer.kind == .UntilEnd { l.keep = false }
+    l.status = status
+    l.first = now
+    l.headed = true
+    // The status line goes on as it is, with the version that this connection has.
+    l.tx.push_str("HTTP/1.1")
+    l.tx.push_bytes(head.view_range(8, line + 1))
+    pass_fields(head.view_of(), all, [], mut l.tx)
+    put_fields(l.reply, mut l.tx)
+    if !l.keep || !l.request.over() { l.tx.push_str("Connection: close\r\n") } else if l.minor == 0 { l.tx.push_str("Connection: keep-alive\r\n") }
+    if !l.request.over() { l.keep = false }
+    l.tx.push_str("\r\n")
+    true
+}
+
+/// Tells the poller what the connection waits for.
+priv fn Relay.arm(mut r: Relay, slot: u64) needs { std.sys.Poll } {
+    if r.lines[slot].client is .Gone { return }
+    let base = (r.lines[slot].turn.to_u64() << 32) | (slot * 2 + TOKEN_LINES)
+    let want = std.sys.Interest.empty()
+    if r.lines[slot].wants_client(r.config.max_head) { want = want.with(.Readable) }
+    if r.lines[slot].tx.len() > r.lines[slot].tx_at { want = want.with(.Writable) }
+    let have = r.lines[slot].client_armed
+    if r.lines[slot].client is .Live { fd } { r.lines[slot].client_armed = arm_one(mut r.poll, fd, base, have, want) }
+    let wish = std.sys.Interest.empty()
+    if r.lines[slot].wants_app() { wish = wish.with(.Readable) }
+    if r.lines[slot].step == .Connecting || r.lines[slot].to_app.len() > r.lines[slot].app_at { wish = wish.with(.Writable) }
+    let had = r.lines[slot].app_armed
+    if r.lines[slot].app is .Live { fd } { r.lines[slot].app_armed = arm_one(mut r.poll, fd, base + 1, had, wish) }
+}
+
+priv fn arm_one(mut poll: std.sys.Poller, fd: std.os.Fd, token: u64, have: Option<std.sys.Interest>, want: std.sys.Interest) -> Option<std.sys.Interest> needs { std.sys.Poll } {
+    let t = std.sys.Token { raw: token }
+    if want.is_empty() {
+        if have.is_some() { std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? () }
+        return .None
+    }
+    let ok = match have {
+        .Some(old) => old == want || (try std.sys.Poll.modify_fd(mut poll, fd.borrow(), t, want)).is_ok()
+        .None => (try std.sys.Poll.register_fd(mut poll, fd.borrow(), t, want)).is_ok()
+    }
+    if ok { .Some(want) } else { have }
+}

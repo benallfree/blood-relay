@@ -1,0 +1,128 @@
+namespace relay
+
+// A reverse proxy. One thread has all connections (loop.blood); it reads a request's head and asks the program's `Front`
+// what to do with it, on other threads, since the answer may take a while. Bodies and streams pass through in pieces.
+
+/// Which connection a request came on. A connection has one request at a time.
+@derive(Copy, Eq, Show)
+pub struct Id { pub slot: u32, pub turn: u32 }
+
+/// A request's head.
+@derive(Eq, Show)
+pub struct Ask {
+    pub id: Id
+    pub method: str
+    /// The path and query as they were sent.
+    pub target: str
+    pub host: str
+    /// In the order they were sent, with their names as they were sent.
+    pub headers: Vec<(str, str)>
+    /// The address the connection came from, without the port.
+    pub peer: str
+    pub upgrade: bool = false
+}
+
+/// The value of the first header with this name, given in lower case.
+pub fn Ask.header(a: Ask, name: str) -> Option<str> {
+    for (n, v) in a.headers { if std.text.ascii_lower_str(n) == name { return .Some(v.clone()) } }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Place {
+    /// A Unix socket.
+    Socket { path: str }
+    /// An address such as `127.0.0.1:8090`.
+    Address { text: str }
+}
+
+@derive(Eq, Show)
+pub enum Decision {
+    Answer { status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
+    /// Pass it on.
+    Pass {
+        to: Place
+        /// Named in the reports about this request.
+        key: str
+        /// These replace the request's headers of the same names. An empty value only takes them away.
+        headers: Vec<(str, str)> = []
+        /// These are added to the answer.
+        reply: Vec<(str, str)> = []
+    }
+}
+
+/// An answer in plain text, as Go's http.Error writes it.
+pub fn plain(status: u16, text: str) -> Decision {
+    .Answer { status, headers: [("Content-Type", "text/plain; charset=utf-8"), ("X-Content-Type-Options", "nosniff")], body: std.bytes.of_str("$text\n") }
+}
+
+/// How a request that was passed on ended.
+@derive(Eq, Show)
+pub struct End {
+    pub id: Id
+    pub key: str
+    /// The answer's status, or 0 when there was none.
+    pub status: u16
+    /// Bytes of the bodies.
+    pub sent: u64
+    pub received: u64
+    /// Milliseconds until the first byte of the answer, and until the end.
+    pub first_ms: u64
+    pub ms: u64
+}
+
+/// The program's side. The methods run on the threads of [[work]] and [[report]], several at once.
+pub service Front {
+    fn decide(ask: Ask) -> Decision
+    /// `key`'s server couldn't be reached, or with `sent`, it ended the connection without an answer.
+    fn failed(ask: Ask, key: str, sent: bool) -> Decision
+    /// Called once for each [[Decision.Pass]].
+    fn ended(end: End)
+}
+
+pub struct Config {
+    /// The longest head of a request.
+    pub max_head: u64 = 1048576
+    pub max_headers: u64 = 1000
+    /// How long a head may take to arrive.
+    pub head_ms: u64 = 60000
+    /// How long a connection may wait for its next request, a body for its next bytes, or bytes for a slow reader.
+    pub idle_ms: u64 = 300000
+    pub connect_ms: u64 = 5000
+    /// How long requests get to finish after [[Handle.stop]].
+    pub drain_ms: u64 = 10000
+    pub max_connections: u64 = 10000
+}
+
+enum Job { Decide { ask: Ask }, Failed { ask: Ask, key: str, sent: bool } }
+struct Done { id: Id, what: Decision }
+
+/// The parts that the threads share.
+pub struct Handle {
+    jobs: std.sync.Channel<Job>
+    done: std.sync.Channel<Done>
+    ends: std.sync.Channel<End>
+    stops: std.sync.Channel<bool>
+    waker: std.sys.Waker
+}
+
+/// Lets requests in progress finish and then ends [[Relay.run]]. A second call ends it at once.
+pub fn Handle.stop(h: Handle) {
+    let _ = h.stops.try_send(true)
+    h.waker.wake()
+}
+
+/// Decides about requests, until the relay ends. Each thread that runs this handles one at a time.
+pub fn work(h: Handle) needs { Front } {
+    while (try h.jobs.recv()) is .Ok(job) {
+        let done = match job {
+            .Decide { ask } => Done { id: ask.id, what: Front.decide(ask) }
+            .Failed { ask, key, sent } => Done { id: ask.id, what: Front.failed(ask, key, sent) }
+        }
+        let _ = h.done.send(done)
+        h.waker.wake()
+    }
+}
+
+/// Passes on how requests ended, until the relay ends.
+pub fn report(h: Handle) needs { Front } { while (try h.ends.recv()) is .Ok(e) { Front.ended(e) } }

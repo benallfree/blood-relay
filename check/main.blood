@@ -1,0 +1,64 @@
+namespace check
+
+// A relay for the tests in client/: `check PORT SOCKET ADDRESS`. The host name says what to do.
+
+layer Rules(socket: str, address: str): relay.Front needs { std.sys.Stdio, std.sys.Clock } {
+    fn decide(ask: relay.Ask) -> relay.Decision {
+        if ask.host == "slow.test" { std.sys.Clock.sleep(std.time.millis(300)) }
+        match ask.host {
+            "answer.test" => .Answer { status: 418, headers: [("X-Peer", ask.peer.clone())], body: std.bytes.of_str("${ask.method} ${ask.target}") }
+            "gone.test" => .Pass { to: .Socket { path: "$socket.gone" }, key: "gone" }
+            "goneaddress.test" => .Pass { to: .Address { text: "127.0.0.1:1" }, key: "goneaddress" }
+            "back.test" => .Pass { to: .Socket { path: "$socket.gone" }, key: "back" }
+            "address.test" => .Pass { to: .Address { text: address.clone() }, key: "address" }
+            _ => .Pass { to: .Socket { path: socket.clone() }, key: ask.host.clone(), headers: [("X-Real-IP", ask.peer.clone()), ("X-Secret", "")], reply: [("X-Relay", "yes")] }
+        }
+    }
+    fn failed(ask: relay.Ask, key: str, sent: bool) -> relay.Decision {
+        if key == "back" && !sent { return .Pass { to: .Socket { path: socket.clone() }, key: "back" } }
+        relay.plain(502, "failed $key $sent")
+    }
+    fn ended(end: relay.End) {
+        say("ended ${end.key} ${end.status} ${end.received} ${end.sent}\n")
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? () }
+
+pub fn main() { provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } { run(std.os.args()) } }
+
+priv fn run(args: [str]) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio, std.sys.Signals } {
+    let words: Vec<str> = []
+    for a in args { words.push(a.clone()) }
+    let n = words.len()
+    let port = std.num.parse_u64(words[n - 3]) ?? 0
+    let (r, handle) = try { relay.bind(std.sys.SocketAddr.localhost(port.to_u16()), relay.Config { head_ms: 1500, idle_ms: 3000, drain_ms: 1500 })? } catch {
+        _ => {
+            say("can't listen\n")
+            return
+        }
+    }
+    defer handle.release()
+    say("listening ${r.port()}\n")
+    provide { Rules(words[n - 2].clone(), words[n - 1].clone()) } {
+        scope {
+            let one = fork { relay.work(handle) }
+            let two = fork { relay.work(handle) }
+            let three = fork { relay.report(handle) }
+            let four = fork { wait_for_end(handle) }
+            r.run(handle)
+            std.tasks.Task.join_ok<()>(move one)
+            std.tasks.Task.join_ok<()>(move two)
+            std.tasks.Task.join_ok<()>(move three)
+            std.tasks.Task.join_ok<()>(move four)
+        }
+    }
+}
+
+/// Stops the relay when the system asks for it.
+priv fn wait_for_end(handle: relay.Handle) needs { std.sys.Signals } {
+    let .Ok(signals) = try std.sys.Signals.open([.Term]) else { return }
+    let _ = std.sys.Signals.wait(signals, .None) ?? .None
+    std.sys.Signals.close(move signals) ?? ()
+    handle.stop()
+}

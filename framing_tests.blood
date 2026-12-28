@@ -1,0 +1,22 @@
+namespace relay
+
+priv fn cut(text: str, piece: u64) -> Option<u64> {
+    let b = Body.chunks()
+    let all = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < all.len() && !b.over() { at += b.take(all[at..std.num.min(all.len(), at + piece)])? }
+    if b.over() { .Some(at) } else { .None }
+}
+
+test "chunks end at the same place whatever pieces they come in" {
+    let text = "5;a=b\r\nhello\r\nA\r\n0123456789\r\n0\r\nX: y\r\n\r\nGET"
+    for piece in 1..60 { assert cut(text, piece) == .Some(text.len() - 3) }
+    for bad in ["5\nhello\r\n0\r\n\r\n", "\r\n", "-1\r\n", "5\r\nhelloo\r\n", "0000000000000001\r\na\r\n"] { assert cut(bad, 100) == .None }
+}
+
+test "an answer's first line" {
+    assert read_status(b"HTTP/1.1 200 OK\r"[0..16]) == .Some(200)
+    assert read_status(b"HTTP/1.0 404"[0..12]) == .Some(404)
+    assert read_status(b"HTTP/2 200 OK"[0..13]) == .None
+    assert read_status(b"HTTP/1.1 2x0"[0..12]) == .None
+}

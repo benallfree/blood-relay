@@ -1,0 +1,9 @@
+Package {
+    name: "check"
+    version: "0.0.1"
+    entry: "check.main"
+    deps: [
+        Dep { name: "relay", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["getpeername"] }
+}
