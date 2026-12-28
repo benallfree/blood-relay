@@ -46,3 +46,7 @@ blood test
 ```bash
 (cd client && CHECK=../out/check go test -count=1 .)
 ```
+
+## License
+
+[MIT](LICENSE)
