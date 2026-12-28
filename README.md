@@ -22,7 +22,7 @@ Then install it from the command line or by hand.
 ### Command line
 
 ```bash
-blood pkg add github:benallfree/blood-relay@v0.1.1 --name relay --caps Clock,Fs,Net,Process,Random,Scheduler --allow-ffi
+blood pkg add github:bloodhq/relay@v0.1.1 --caps Clock,Fs,Net,Process,Random,Scheduler --allow-ffi
 ```
 
 This adds the package to `package.blood` and records the exact commit in `package.lock`.
@@ -36,7 +36,7 @@ deps: [
     Dep {
         name: "relay"
         source: .Git {
-            url: "https://github.com/benallfree/blood-relay.git"
+            url: "https://github.com/bloodhq/relay.git"
             tag: "v0.1.1"
         }
         caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
