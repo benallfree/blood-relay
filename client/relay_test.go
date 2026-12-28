@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,8 @@ func backend() http.Handler {
 	})
 	m.HandleFunc("/two", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Two", "theirs")
+		w.Header().Add("Server-Timing", "db;dur=1")
+		w.Header().Add("Server-Timing", "cache;desc=\"x\"")
 		w.Header().Set("X-Hidden-One", "1")
 		if v := r.URL.Query().Get("vary"); v != "" {
 			w.Header().Set("Vary", v)
@@ -507,11 +510,13 @@ func TestManyAtOnce(t *testing.T) {
 	}
 }
 
+var timing = regexp.MustCompile(`^db;dur=1, cache;desc="x", origin;dur=[0-9]+\.0, wake;dur=2\.5$`)
+
 func TestDefaultsAndHidden(t *testing.T) {
 	for given, want := range map[string]string{"": "Origin", "Accept": "Accept|Origin", "accept,+origin": "accept, origin", "*": "*"} {
 		res, _ := do(t, req("GET", "replied.test", "/two?vary="+given, nil))
 		h := res.Header
-		if got := strings.Join(h.Values("Vary"), "|"); got != want || strings.Join(h.Values("X-Two"), "|") != "theirs" || h.Get("X-Mine") != "yes" || h.Get("X-Hidden-One") != "" {
+		if got := strings.Join(h.Values("Vary"), "|"); got != want || strings.Join(h.Values("X-Two"), "|") != "theirs" || h.Get("X-Mine") != "yes" || h.Get("X-Hidden-One") != "" || !timing.MatchString(strings.Join(h.Values("Server-Timing"), "|")) {
 			t.Errorf("%q: %v", given, h)
 		}
 	}

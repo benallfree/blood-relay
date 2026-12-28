@@ -66,6 +66,9 @@ priv struct Line {
     reply: Vec<(str, str)> = []
     defaults: Vec<(str, str)> = []
     hide: Vec<str> = []
+    timing: str = ""
+    /// When the request was passed on.
+    passed: u64 = 0
     /// Decided with `Later`: it is asked about again at `until`, with this key.
     later: Option<str> = .None
     status: u16 = 0
@@ -333,7 +336,7 @@ priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { st
             r.lines[slot].later = .Some(key.clone())
             r.lines[slot].until = now + LATER_MS
         }
-        .Pass { to, key, headers, reply, defaults, hide } => {
+        .Pass { to, key, headers, reply, defaults, hide, timing } => {
             if r.lines[slot].partly {
                 // Part of the body went to the server that failed, so it can't be sent again.
                 r.told(slot, now)
@@ -350,6 +353,7 @@ priv fn Relay.decided(mut r: Relay, slot: u64, d: Decision, now: u64) needs { st
             r.lines[slot].reply = reply.clone()
             r.lines[slot].defaults = defaults.clone()
             r.lines[slot].hide = hide.clone()
+            r.lines[slot].timing = timing.clone()
             let done = match to {
                 .Socket { path } => {
                     match move (try std.sys.Unix.connect(path)) {
@@ -406,6 +410,7 @@ priv fn Relay.connected(mut r: Relay, slot: u64, now: u64) needs { std.sys.Net, 
 /// Sends the request's head.
 priv fn Line.begin(mut l: Line, now: u64) {
     l.step = .Passing
+    l.passed = now
     l.headed = false
     l.until = 0
     l.first = 0
@@ -786,8 +791,13 @@ priv fn Line.answered(mut l: Line, n: u64, now: u64) -> bool {
     l.tx.push_bytes(head.view_range(8, line + 1))
     let kept: Vec<Field> = []
     let more: Vec<(str, str)> = []
+    let timings: Vec<str> = []
     for f in all {
         let low = std.text.ascii_lower_str(f.name)
+        if l.timing != "" && low == "server-timing" {
+            if f.value.trim() != "" { timings.push(f.value.clone()) }
+            continue
+        }
         if l.hide.find_index({ h => low.starts_with(h) }).is_none() { kept.push(f.clone()) }
     }
     for (n, v) in l.defaults {
@@ -799,6 +809,11 @@ priv fn Line.answered(mut l: Line, n: u64, now: u64) -> bool {
             for f in kept { if std.text.ascii_lower_str(f.name) == name && (has_token(f.value, std.text.ascii_lower_str(v)) || has_token(f.value, "*")) { had = true } }
             if !had { more.push((n.clone(), v.clone())) }
         }
+    }
+    if l.timing != "" {
+        timings.push("origin;dur=${now - l.passed}.0")
+        timings.push(l.timing.clone())
+        more.push(("Server-Timing", std.text.join(timings, ", ")))
     }
     pass_fields(head.view_of(), kept, [], mut l.tx)
     put_fields(more, mut l.tx)

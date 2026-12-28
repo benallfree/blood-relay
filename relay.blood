@@ -52,6 +52,9 @@ pub enum Decision {
         defaults: Vec<(str, str)> = []
         /// The answer's headers whose names begin with one of these, in lower case, are taken away.
         hide: Vec<str> = []
+        /// With a value, the answer's `Server-Timing` gets `origin;dur=…`, the milliseconds from passing the request on
+        /// to the answer's head, and then this, such as `wake;dur=3.0`. They come after what the header has already.
+        timing: str = ""
     }
     /// Call [[Front.failed]] with this key a moment later (250 ms), such as while a server restarts. No thread waits
     /// for it.

@@ -12,7 +12,7 @@ layer Rules(socket: str, address: str): relay.Front needs { std.sys.Stdio, std.s
             "goneaddress.test" => .Pass { to: .Address { text: "127.0.0.1:1" }, key: "goneaddress" }
             "back.test" => .Pass { to: .Socket { path: "$socket.gone" }, key: "back" }
             "later.test" => .Later { key: "later" }
-            "replied.test" => .Pass { to: .Socket { path: socket.clone() }, key: "replied", defaults: [("X-Two", "mine"), ("X-Mine", "yes"), ("Vary", "Origin")], hide: ["x-hidden-"] }
+            "replied.test" => .Pass { to: .Socket { path: socket.clone() }, key: "replied", defaults: [("X-Two", "mine"), ("X-Mine", "yes"), ("Vary", "Origin")], hide: ["x-hidden-"], timing: "wake;dur=2.5" }
             "address.test" => .Pass { to: .Address { text: address.clone() }, key: "address" }
             _ => .Pass { to: .Socket { path: socket.clone() }, key: ask.host.clone(), headers: [("X-Real-IP", ask.peer.clone()), ("X-Secret", "")], reply: [("X-Relay", "yes")] }
         }
