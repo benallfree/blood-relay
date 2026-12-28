@@ -1,11 +1,13 @@
 /// A reverse proxy for HTTP/1.1: takes connections, asks the program where each request goes, and passes the bytes on.
 Package {
     name: "relay"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    // For std.os.Libc, which connects to Unix sockets without waiting.
+    ffi: Ffi {}
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

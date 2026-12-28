@@ -15,7 +15,7 @@ The program provides a `relay.Front`:
 
 [check/main.blood](check/main.blood) is a whole program: `relay.bind` gives the relay and a handle, `relay.run` runs it, and the threads that decide and report run `relay.work` and `relay.report` with the handle. `handle.stop()` lets requests in progress finish. `relay.adopt` is `relay.bind` for a socket that already listens.
 
-It also provides `relay.Peer`, which gives the address of a connection's client, and `std.os.Libc`, which `relay.run` uses to connect to Unix sockets without waiting. Both need an `ffi` entry in the program's manifest, as in [check/package.blood](check/package.blood).
+It also provides `relay.Peer`, which gives the address of a connection's client, and `std.os.Libc`, which `relay.run` uses to connect to Unix sockets without waiting. Both are C calls, so the program's manifest needs an `ffi` entry, and `allow_ffi: true` on the relay's `Dep`, as in [check/package.blood](check/package.blood).
 
 ## What it does with a request
 
